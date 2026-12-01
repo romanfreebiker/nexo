@@ -46,7 +46,7 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(!p.startsWith('/api/'))die(404,'No encontrado');
  if(r.method==='OPTIONS')return Object.keys(cors(r)).length?new Response(null,{status:204,headers:cors(r)}):reply(r,{error:'Origen no autorizado'},403);
  let configured=!!env.NEXO_DB&&/^[A-Za-z0-9_-]{32,128}$/.test(env.NEXO_ADMIN_KEY||'');
- if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24});
+ if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24,centralRevision:25});
  if(!configured)die(503,'Configura NEXO_DB y NEXO_ADMIN_KEY');
  let db=env.NEXO_DB,key=env.NEXO_ADMIN_KEY,now=new Date().toISOString();
  if((p==='/api/mobile'||p==='/api/mobile/verify')&&r.method==='GET'){
@@ -61,6 +61,21 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(!await equal(bearer(r),key))die(401,'Clave de Central incorrecta');
  await initialize(db);
  if(p==='/api/admin/status'&&r.method==='GET'){let q=await db.prepare('SELECT id,active,token_hash IS NOT NULL AS published,updated_at,last_seen FROM nexo_containers').all();return reply(r,{service:VERSION,containers:q.results.map(x=>({id:x.id,active:!!x.active,published:!!x.published,updatedAt:x.updated_at,lastSeen:x.last_seen}))})}
+ if(p==='/api/admin/central'){
+  await db.prepare("CREATE TABLE IF NOT EXISTS nexo_central (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
+  if(r.method==='GET'){let row=await db.prepare('SELECT revision,payload,updated_at FROM nexo_central WHERE id=1').first();return reply(r,{revision:row?.revision||0,state:row?JSON.parse(row.payload):null,updatedAt:row?.updated_at||null})}
+  let d=await jsonBody(r),s=d.state;
+  if(!Number.isSafeInteger(d.revision)||d.revision<0||!s||!Array.isArray(s.apps)||!Array.isArray(s.users)||!Array.isArray(s.departments)||!s.departments.length||[s.apps,s.users,s.departments].some(a=>a.length>1000)||!s.settings||typeof s.settings.menu!=='string')die(400,'Registro de Central inválido');
+  let ai=new Set(),di=new Map(),ui=new Set();
+  for(let a of s.apps){let k=id(a.id);if(ai.has(k)||typeof a.enabled!=='boolean'||!/^#[0-9a-f]{6}$/i.test(a.color))die(400,'Aplicación inválida');ai.add(k);str(a.name,60,true);str(a.desc||'',160);if(a.url)url(a.url)}
+  for(let a of s.departments){let k=id(a.id);if(di.has(k)||!Array.isArray(a.sectors)||a.sectors.length>1000)die(400,'Departamento inválido');str(a.name,80,true);a.sectors.forEach(x=>str(x,80,true));di.set(k,new Set(a.sectors))}
+  for(let u of s.users){let k=id(u.id);if(ui.has(k)||!di.has(u.departmentId)||typeof u.active!=='boolean'||!Array.isArray(u.links)||u.links.length>150||typeof u.area!=='string'||(u.area&&!di.get(u.departmentId).has(u.area)))die(400,'Operario inválido');ui.add(k);str(u.name,80,true);str(u.role||'',80);let seen=new Set();for(let l of u.links){if(!ai.has(l.appId)||seen.has(l.appId))die(400,'Asignación inválida');seen.add(l.appId);url(l.url)}}
+  if(s.settings.menu)url(s.settings.menu);
+  let payload=JSON.stringify({apps:s.apps,users:s.users,departments:s.departments,settings:{menu:s.settings.menu}});
+  let q=d.revision===0?await db.prepare('INSERT OR IGNORE INTO nexo_central(id,revision,payload,updated_at) VALUES(1,1,?,?)').bind(payload,now).run():await db.prepare('UPDATE nexo_central SET revision=revision+1,payload=?,updated_at=? WHERE id=1 AND revision=?').bind(payload,now,d.revision).run();
+  if(!q.meta.changes)die(409,'Otra Central ha modificado los datos. No se ha sobrescrito ningún registro.');
+  return reply(r,{revision:d.revision+1,updatedAt:now});
+ }
  let d=await jsonBody(r);
  if(p==='/api/admin/publish'){
   let c=clean(d.container);if(!c.active)die(409,'Activa el contenedor primero');
