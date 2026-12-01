@@ -1,7 +1,7 @@
 // NEXO R9. Desplegar como Cloudflare Worker con NEXO_DB (D1) y NEXO_ADMIN_KEY (secreto aleatorio).
 const ORIGIN='https://romanfreebiker.github.io', ROOT=ORIGIN+'/nexo/movil/', VERSION='NEXO-R9';
-const UI_REV='21';
-const ASSETS={'/':'installer-r21.html','/index.html':'installer-r21.html','/instalar.html':'installer-r21.html','/inicio.html':'launcher-r21.html','/manifest.webmanifest':'manifest-r21.webmanifest','/sw.js':'sw-r21.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/card.png':'card.png'};
+const UI_REV='22';
+const ASSETS={'/':'installer-r22.html','/index.html':'installer-r22.html','/instalar.html':'installer-r22.html','/inicio.html':'launcher-r22.html','/manifest.webmanifest':'manifest-r22.webmanifest','/sw.js':'sw-r22.js','/icon-192.png':'icon-192.png','/icon-512.png':'icon-512.png','/card.png':'card.png','/card-r22.jpg':'card-r15.jpg'};
 const enc=new TextEncoder();
 const die=(status,message)=>{throw Object.assign(Error(message),{status})};
 const bearer=r=>(r.headers.get('Authorization')||'').match(/^Bearer ([A-Za-z0-9_-]{32,128})$/)?.[1]||'';
@@ -17,13 +17,20 @@ function url(v){let s=str(v,4096,true),u;try{u=new URL(s)}catch{die(400,'Enlace 
 function clean(v){if(!v||typeof v.active!=='boolean'||!Array.isArray(v.apps)||v.apps.length>150)die(400,'Contenedor inválido');let seen=new Set(),apps=v.apps.map(a=>{let k=id(a.id);if(seen.has(k)||!/^#[0-9a-f]{6}$/i.test(a.color))die(400,'Aplicación inválida o duplicada');seen.add(k);return {id:k,name:str(a.name,60,true),desc:str(a.desc||'',160),color:a.color,url:url(a.url),central:a.central===true}});return {id:id(v.id),name:str(v.name,80,true),department:str(v.department||'',80),sector:str(v.sector||'',80),role:str(v.role||'',80),active:v.active,apps}}
 async function jsonBody(r){if(r.method!=='POST')die(405,'Método no permitido');if(!(r.headers.get('Content-Type')||'').includes('application/json'))die(415,'Se requiere JSON');let s=await r.text();if(s.length>1000000)die(413,'Solicitud demasiado grande');try{return JSON.parse(s)}catch{die(400,'JSON inválido')}}
 async function initialize(db){await db.prepare("CREATE TABLE IF NOT EXISTS nexo_containers (id TEXT PRIMARY KEY, payload TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0, nonce TEXT, token_hash TEXT UNIQUE, updated_at TEXT NOT NULL, last_seen TEXT)").run()}
-async function asset(r,p){let u=new URL(r.url),f=(p==='/'||p==='/index.html')&&u.searchParams.get('launch')==='nexo'?ASSETS['/inicio.html']:ASSETS[p],upstream=new URL(ROOT+f),dynamic=/\.(html|webmanifest|js)$/.test(f);if(dynamic){upstream.searchParams.set('nexo_rev',UI_REV);upstream.searchParams.set('request',u.searchParams.get('v')||UI_REV)}let a=await fetch(upstream.toString(),dynamic?{cache:'no-store',cf:{cacheTtl:0,cacheEverything:false}}:undefined);if(!a.ok)return new Response('NEXO móvil aún no disponible',{status:503,headers:{'Cache-Control':'no-store'}});let type=f.endsWith('.html')?'text/html; charset=utf-8':f.endsWith('.webmanifest')?'application/manifest+json':f.endsWith('.js')?'application/javascript; charset=utf-8':'image/png';return new Response(r.method==='HEAD'?null:a.body,{headers:{'Content-Type':type,'Cache-Control':type.startsWith('image/')?'public, max-age=300':'no-store, max-age=0, must-revalidate','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",...(p==='/sw.js'?{'Service-Worker-Allowed':'/'}:{})}})}
+async function asset(r,p){
+ const u=new URL(r.url),f=(p==='/'||p==='/index.html')&&u.searchParams.get('launch')==='nexo'?ASSETS['/inicio.html']:ASSETS[p];
+ // Versioned filenames avoid stale HTML without compatibility-dependent fetch options.
+ let a;try{a=await fetch(ROOT+f)}catch(e){console.error('NEXO asset fetch failed',f,String(e));return new Response('NEXO: no se pudo cargar el archivo '+f,{status:502,headers:{'Cache-Control':'no-store','Content-Type':'text/plain; charset=utf-8'}})}
+ if(!a.ok){console.error('NEXO upstream status',f,a.status);return new Response('NEXO: archivo no disponible ('+a.status+')',{status:503,headers:{'Cache-Control':'no-store','Content-Type':'text/plain; charset=utf-8'}})}
+ const type=f.endsWith('.html')?'text/html; charset=utf-8':f.endsWith('.webmanifest')?'application/manifest+json':f.endsWith('.js')?'application/javascript; charset=utf-8':f.endsWith('.jpg')?'image/jpeg':'image/png';
+ return new Response(r.method==='HEAD'?null:a.body,{headers:{'Content-Type':type,'Cache-Control':type.startsWith('image/')?'public, max-age=300':'no-store, max-age=0, must-revalidate','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",...(p==='/sw.js'?{'Service-Worker-Allowed':'/'}:{})}})
+}
 export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if((r.method==='GET'||r.method==='HEAD')&&Object.hasOwn(ASSETS,p))return await asset(r,p);
  if(!p.startsWith('/api/'))die(404,'No encontrado');
  if(r.method==='OPTIONS')return Object.keys(cors(r)).length?new Response(null,{status:204,headers:cors(r)}):reply(r,{error:'Origen no autorizado'},403);
  let configured=!!env.NEXO_DB&&/^[A-Za-z0-9_-]{32,128}$/.test(env.NEXO_ADMIN_KEY||'');
- if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:21,installerSeparated:true});
+ if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:22,installerSeparated:true});
  if(!configured)die(503,'Configura NEXO_DB y NEXO_ADMIN_KEY');
  let db=env.NEXO_DB,key=env.NEXO_ADMIN_KEY,now=new Date().toISOString();
  if((p==='/api/mobile'||p==='/api/mobile/verify')&&r.method==='GET'){
