@@ -1,0 +1,25 @@
+{
+  "name": "NEXO · Centro de aplicaciones",
+  "short_name": "NEXO",
+  "id": "./",
+  "start_url": "./inicio.html?launch=nexo",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#101820",
+  "theme_color": "#101820",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
