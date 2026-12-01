@@ -21,7 +21,7 @@ assert c.size==(2500,450), c.size
 # Keep the exact pixels of CENTRO DE APLICACIONES and center them.
 phrase=c.crop((900,260,1290,291))
 d=ImageDraw.Draw(c)
-d.rectangle((850,258,1650,293),fill=(8,16,26))
+d.rectangle((825,255,1670,296),fill=(8,16,26))
 c.paste(phrase,(1055,260))
 d.rounded_rectangle((995,274,1038,279),radius=2,fill=(193,49,66))
 d.rounded_rectangle((1462,274,1505,279),radius=2,fill=(193,49,66))
