@@ -1,0 +1,19 @@
+name: Render NEXO R13 artwork
+on:
+  push:
+    branches: [nexo-r13-build-brand-assets]
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install Pillow
+      - run: python .github/render-nexo-r13.py
+      - run: |
+          git config user.name "NEXO asset build"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add movil/card-r13.jpg movil/banner-r13.png movil/central-r13.png
+          git commit -m "Render exact NEXO assets without department subtitle"
+          git push origin HEAD:nexo-r13-build-brand-assets
