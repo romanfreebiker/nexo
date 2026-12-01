@@ -2,7 +2,7 @@
   "name": "NEXO · Centro de aplicaciones",
   "short_name": "NEXO",
   "id": "./",
-  "start_url": "./",
+  "start_url": "./?launch=nexo",
   "scope": "./",
   "display": "standalone",
   "background_color": "#101820",
