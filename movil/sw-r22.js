@@ -1,5 +1,5 @@
-const CACHE='nexo-mobile-shell-r22';
-const ASSETS=['./icon-192.png','./icon-512.png','./card.png?v=22'];
+const CACHE='nexo-mobile-shell-r23';
+const ASSETS=['./icon-192.png','./icon-512.png','./card.png?v=23'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('nexo-mobile-shell-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{
