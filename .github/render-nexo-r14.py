@@ -24,11 +24,12 @@ for y in range(y0,y1):
         a=max(0,min(255,round((max(p)-25)*255/230)))
         phrase.putpixel((x-x0,y-y0),(250,250,250,a))
 # Clear both old subtitle lines, without touching the symbol, signature or logo.
-for y in range(145,189):
-    for x in range(190,595):
-        t=(y-144)/45
-        a=original.getpixel((x,144));b=original.getpixel((x,189))
-        im.putpixel((x,y),tuple(round(i*(1-t)+j*t) for i,j in zip(a,b)))
+for x0c,x1c,y0c,y1c in [(190,510,145,168),(190,440,169,188)]:
+    for y in range(y0c,y1c):
+        for x in range(x0c,x1c):
+            t=(y-(y0c-1))/(y1c-y0c+1)
+            a=original.getpixel((x,y0c-1));b=original.getpixel((x,y1c))
+            im.putpixel((x,y),tuple(round(i*(1-t)+j*t) for i,j in zip(a,b)))
 center=(logo[0]+logo[2])/2
 # Make room for identical lateral accent lines.
 maxw=int(logo[2]-logo[0]-70)
