@@ -36,6 +36,20 @@ function previewPage(r){
 }
 function previewImage(r){const bytes=Uint8Array.from(atob(PREVIEW_CARD),c=>c.charCodeAt(0));return new Response(r.method==='HEAD'?null:bytes,{headers:{'Content-Type':'image/jpeg','Content-Length':String(bytes.length),'Cache-Control':'public, max-age=86400','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'}})}
 
+async function centralTable(db){await db.prepare("CREATE TABLE IF NOT EXISTS nexo_central (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run()}
+function publicRows(rows){return rows.map(x=>({id:x.id,active:!!x.active,published:!!x.published,updatedAt:x.updated_at,lastSeen:x.last_seen}))}
+async function sharedSnapshot(db){let [a,b]=await db.batch([db.prepare('SELECT revision,payload,updated_at FROM nexo_central WHERE id=1'),db.prepare('SELECT id,active,token_hash IS NOT NULL AS published,updated_at,last_seen FROM nexo_containers')]);let row=a.results[0],v=row?JSON.parse(row.payload):null;return {revision:row?.revision||0,state:v?{apps:v.apps,users:v.users,departments:v.departments,settings:v.settings,history:v.history||[]}:null,operation:v?.operation||null,updatedAt:row?.updated_at||null,publications:publicRows(b.results)}}
+function validateCentral(s){
+ if(!s||!Array.isArray(s.apps)||!Array.isArray(s.users)||!Array.isArray(s.departments)||!s.departments.length||[s.apps,s.users,s.departments].some(a=>a.length>1000)||!s.settings||typeof s.settings.menu!=='string')die(400,'Registro de Central inválido');
+ let ai=new Set(),an=new Set(),di=new Map(),dn=new Set(),ui=new Set(),norm=x=>x.trim().replace(/\s+/g,' ').toLocaleLowerCase('es');
+ let apps=s.apps.map(a=>{let k=id(a.id),n=str(a.name,60,true),nk=norm(n);if(ai.has(k)||an.has(nk)||typeof a.enabled!=='boolean'||!/^#[0-9a-f]{6}$/i.test(a.color))die(400,'Aplicación inválida o duplicada');ai.add(k);an.add(nk);return {id:k,name:n,desc:str(a.desc||'',160),url:a.url?url(a.url):'',color:a.color,enabled:a.enabled}});
+ let departments=s.departments.map(a=>{let k=id(a.id),n=str(a.name,80,true),nk=norm(n);if(di.has(k)||dn.has(nk)||!Array.isArray(a.sectors)||a.sectors.length>1000)die(400,'Departamento inválido o duplicado');let seen=new Set(),sectors=a.sectors.map(x=>{let v=str(x,80,true),sk=norm(v);if(seen.has(sk))die(400,'Sector duplicado');seen.add(sk);return v});di.set(k,new Set(sectors));dn.add(nk);return {id:k,name:n,sectors}});
+ let users=s.users.map(u=>{let k=id(u.id);if(ui.has(k)||!di.has(u.departmentId)||typeof u.active!=='boolean'||!Array.isArray(u.links)||u.links.length>150||typeof u.area!=='string'||(u.area&&!di.get(u.departmentId).has(u.area)))die(400,'Operario inválido');ui.add(k);let seen=new Set(),links=u.links.map(l=>{if(!ai.has(l.appId)||seen.has(l.appId))die(400,'Asignación inválida');seen.add(l.appId);return {appId:l.appId,url:url(l.url),central:l.central===true}});return {id:k,name:str(u.name,80,true),departmentId:u.departmentId,area:str(u.area,80),role:str(u.role||'',80),active:u.active,links}});
+ let history=Array.isArray(s.history)?s.history.slice(0,200).map(x=>({at:str(x.at,50,true),text:str(x.text,1000,true)})):[];
+ return {apps,users,departments,settings:{menu:s.settings.menu?url(s.settings.menu):''},history}
+}
+function projectCentral(s){let am=new Map(s.apps.map(x=>[x.id,x])),dm=new Map(s.departments.map(x=>[x.id,x.name])),normalize=v=>{let u=new URL(v);u.hash='';u.pathname=u.pathname.replace(/\/+$/,'')||'/';return u.href};return s.users.map(u=>clean({id:u.id,name:u.name,department:dm.get(u.departmentId)||'',sector:u.area,role:u.role,active:u.active,apps:u.links.filter(l=>am.get(l.appId)?.enabled).map(l=>{let a=am.get(l.appId);return {id:a.id,name:a.name,desc:a.desc,color:a.color,url:l.url,central:l.central===true||!!a.url&&normalize(a.url)===normalize(l.url)}})}))}
+
 export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(r.method==='GET'||r.method==='HEAD'){
   if(p===PREVIEW_PATH||p===PREVIEW_PATH+'/')return previewPage(r);
@@ -46,7 +60,7 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(!p.startsWith('/api/'))die(404,'No encontrado');
  if(r.method==='OPTIONS')return Object.keys(cors(r)).length?new Response(null,{status:204,headers:cors(r)}):reply(r,{error:'Origen no autorizado'},403);
  let configured=!!env.NEXO_DB&&/^[A-Za-z0-9_-]{32,128}$/.test(env.NEXO_ADMIN_KEY||'');
- if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24,centralRevision:25});
+ if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24,centralRevision:26});
  if(!configured)die(503,'Configura NEXO_DB y NEXO_ADMIN_KEY');
  let db=env.NEXO_DB,key=env.NEXO_ADMIN_KEY,now=new Date().toISOString();
  if((p==='/api/mobile'||p==='/api/mobile/verify')&&r.method==='GET'){
@@ -62,32 +76,56 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  await initialize(db);
  if(p==='/api/admin/status'&&r.method==='GET'){let q=await db.prepare('SELECT id,active,token_hash IS NOT NULL AS published,updated_at,last_seen FROM nexo_containers').all();return reply(r,{service:VERSION,containers:q.results.map(x=>({id:x.id,active:!!x.active,published:!!x.published,updatedAt:x.updated_at,lastSeen:x.last_seen}))})}
  if(p==='/api/admin/central'){
-  await db.prepare("CREATE TABLE IF NOT EXISTS nexo_central (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
-  if(r.method==='GET'){let row=await db.prepare('SELECT revision,payload,updated_at FROM nexo_central WHERE id=1').first();return reply(r,{revision:row?.revision||0,state:row?JSON.parse(row.payload):null,updatedAt:row?.updated_at||null})}
-  let d=await jsonBody(r),s=d.state;
-  if(!Number.isSafeInteger(d.revision)||d.revision<0||!s||!Array.isArray(s.apps)||!Array.isArray(s.users)||!Array.isArray(s.departments)||!s.departments.length||[s.apps,s.users,s.departments].some(a=>a.length>1000)||!s.settings||typeof s.settings.menu!=='string')die(400,'Registro de Central inválido');
-  let ai=new Set(),di=new Map(),ui=new Set();
-  for(let a of s.apps){let k=id(a.id);if(ai.has(k)||typeof a.enabled!=='boolean'||!/^#[0-9a-f]{6}$/i.test(a.color))die(400,'Aplicación inválida');ai.add(k);str(a.name,60,true);str(a.desc||'',160);if(a.url)url(a.url)}
-  for(let a of s.departments){let k=id(a.id);if(di.has(k)||!Array.isArray(a.sectors)||a.sectors.length>1000)die(400,'Departamento inválido');str(a.name,80,true);a.sectors.forEach(x=>str(x,80,true));di.set(k,new Set(a.sectors))}
-  for(let u of s.users){let k=id(u.id);if(ui.has(k)||!di.has(u.departmentId)||typeof u.active!=='boolean'||!Array.isArray(u.links)||u.links.length>150||typeof u.area!=='string'||(u.area&&!di.get(u.departmentId).has(u.area)))die(400,'Operario inválido');ui.add(k);str(u.name,80,true);str(u.role||'',80);let seen=new Set();for(let l of u.links){if(!ai.has(l.appId)||seen.has(l.appId))die(400,'Asignación inválida');seen.add(l.appId);url(l.url)}}
-  if(s.settings.menu)url(s.settings.menu);
-  let payload=JSON.stringify({apps:s.apps,users:s.users,departments:s.departments,settings:{menu:s.settings.menu}});
-  let q=d.revision===0?await db.prepare('INSERT OR IGNORE INTO nexo_central(id,revision,payload,updated_at) VALUES(1,1,?,?)').bind(payload,now).run():await db.prepare('UPDATE nexo_central SET revision=revision+1,payload=?,updated_at=? WHERE id=1 AND revision=?').bind(payload,now,d.revision).run();
-  if(!q.meta.changes)die(409,'Otra Central ha modificado los datos. No se ha sobrescrito ningún registro.');
-  return reply(r,{revision:d.revision+1,updatedAt:now});
+  await centralTable(db);
+  if(r.method==='GET')return reply(r,await sharedSnapshot(db));
+  let d=await jsonBody(r);
+  if(!Number.isSafeInteger(d.revision)||d.revision<0||!/^op-[A-Za-z0-9_-]{1,117}$/.test(d.operation||'')||!Array.isArray(d.removed)||d.removed.length>1000)die(400,'Solicitud de revisión inválida');
+  let s=validateCentral(d.state),removed=[...new Set(d.removed.map(id))],before=await sharedSnapshot(db);
+  if(before.operation===d.operation){if(JSON.stringify(before.state)!==JSON.stringify(s))die(409,'Identificador de operación reutilizado');return reply(r,before)}
+  if(before.revision!==d.revision)die(409,'Otra Central ha modificado los datos. No se ha sobrescrito ningún registro. Conserva tu borrador.');
+  if(!s.apps.length||!s.users.length)die(400,'Protección anti-vaciado: catálogo y operarios deben contener datos.');
+  if(d.revision===0&&(!d.migration||d.backupConfirmed!==true||removed.length))die(400,'La primera migración requiere copia del taller confirmada.');
+  if(d.revision>0&&d.migration)die(409,'La Central ya existe.');
+  const newIds=new Set(s.users.map(u=>u.id)),oldIds=new Set(before.state?.users.map(u=>u.id)||[]);
+  if(removed.some(k=>!oldIds.has(k)||newIds.has(k)))die(400,'Retirada de contenedor no válida.');
+  let missing=before.publications.filter(x=>x.published&&!newIds.has(x.id)&&!removed.includes(x.id));
+  if(missing.length)die(409,'Faltan '+missing.length+' contenedor(es) ya publicados. No se ha cambiado ningún dato. Recupera sus fichas originales o confirma su retirada.');
+  const payload=JSON.stringify({...s,mobile:projectCentral(s),operation:d.operation}),retired=JSON.stringify(removed),next=d.revision+1;
+  if(enc.encode(payload).length>1700000)die(413,'Central demasiado grande para una revisión segura.');
+  // The SQL guard also catches a publication created between the validation read and the write.
+  const guard="NOT EXISTS (SELECT 1 FROM nexo_containers c WHERE c.token_hash IS NOT NULL AND NOT EXISTS (SELECT 1 FROM json_each(?, '$.users') u WHERE json_extract(u.value,'$.id')=c.id) AND NOT EXISTS (SELECT 1 FROM json_each(?) x WHERE x.value=c.id))";
+  let write=d.revision===0?db.prepare("INSERT INTO nexo_central(id,revision,payload,updated_at) SELECT 1,1,?,? WHERE "+guard+" ON CONFLICT(id) DO NOTHING").bind(payload,now,payload,retired):db.prepare("UPDATE nexo_central SET revision=revision+1,payload=?,updated_at=? WHERE id=1 AND revision=? AND "+guard).bind(payload,now,d.revision,payload,retired);
+  if(d.revision===0){let q=await write.run();if(!q.meta.changes){let latest=await sharedSnapshot(db);if(latest.operation===d.operation)return reply(r,latest);die(409,'La Central ya fue inicializada o faltan fichas publicadas. No se ha sobrescrito nada.')}return reply(r,await sharedSnapshot(db))}
+  // D1 batch is atomic: all projections and explicit revocations commit with the CAS revision, or none do.
+  const cas="EXISTS (SELECT 1 FROM nexo_central WHERE id=1 AND revision=? AND json_extract(payload,'$.operation')=?)";
+  let refresh=db.prepare("WITH projection AS (SELECT value AS p,json_extract(value,'$.id') AS id,json_extract(value,'$.active') AS active FROM json_each(?, '$.mobile')) UPDATE nexo_containers SET payload=(SELECT p FROM projection WHERE projection.id=nexo_containers.id),active=(SELECT active FROM projection WHERE projection.id=nexo_containers.id),updated_at=? WHERE token_hash IS NOT NULL AND "+cas+" AND EXISTS (SELECT 1 FROM projection WHERE projection.id=nexo_containers.id AND (projection.p<>nexo_containers.payload OR projection.active<>nexo_containers.active))").bind(payload,now,next,d.operation);
+  let revoke=db.prepare("UPDATE nexo_containers SET active=0,nonce=NULL,token_hash=NULL,payload='{}',last_seen=NULL,updated_at=? WHERE token_hash IS NOT NULL AND "+cas+" AND id IN (SELECT value FROM json_each(?))").bind(now,next,d.operation,retired);
+  let results=await db.batch([write,refresh,revoke]);let latest=await sharedSnapshot(db);
+  if(!results[0].meta.changes&&latest.operation!==d.operation)die(409,'Otra Central ha modificado los datos o se ha publicado una ficha que falta. No se ha sobrescrito nada.');
+  return reply(r,latest);
  }
  let d=await jsonBody(r);
- if(p==='/api/admin/publish'){
-  let c=clean(d.container);if(!c.active)die(409,'Activa el contenedor primero');
-  let n=b64(crypto.getRandomValues(new Uint8Array(32))),t=await tokenFor(key,n),h=await hash(t);
-  await db.prepare('INSERT INTO nexo_containers(id,payload,active,nonce,token_hash,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,active=excluded.active,nonce=COALESCE(nexo_containers.nonce,excluded.nonce),token_hash=COALESCE(nexo_containers.token_hash,excluded.token_hash),updated_at=excluded.updated_at').bind(c.id,JSON.stringify(c),1,n,h,now).run();
-  let row=await db.prepare('SELECT nonce,token_hash FROM nexo_containers WHERE id=? AND active=1').bind(c.id).first();
-  if(!row?.nonce)die(409,'Acceso retirado');let token=await tokenFor(key,row.nonce);if(await hash(token)!==row.token_hash)die(409,'Clave de Central cambiada. Retira y genera un acceso nuevo.');
-  return reply(r,{id:c.id,token,updatedAt:now});
- }
- if(p==='/api/admin/sync'){let c=clean(d.container),q=await db.prepare('UPDATE nexo_containers SET payload=?,active=?,updated_at=? WHERE id=? AND token_hash IS NOT NULL').bind(JSON.stringify(c),c.active?1:0,now,c.id).run();return reply(r,{id:c.id,published:!!q.meta.changes,updatedAt:now})}
+ if(p==='/api/admin/sync')die(409,'La sincronización de contenedores se realiza desde Central compartida R26. Actualiza la página.');
  if(p==='/api/admin/link'){let k=id(d.id),row=await db.prepare('SELECT nonce,token_hash,active FROM nexo_containers WHERE id=?').bind(k).first();if(!row?.nonce||!row.active)die(409,'Contenedor no publicado o desactivado');let t=await tokenFor(key,row.nonce);if(await hash(t)!==row.token_hash)die(409,'Clave de Central cambiada. Retira y genera un acceso nuevo.');return reply(r,{id:k,token:t})}
- if(p==='/api/admin/revoke'){let k=id(d.id);await db.prepare("UPDATE nexo_containers SET active=0,nonce=NULL,token_hash=NULL,payload='{}',last_seen=NULL,updated_at=? WHERE id=?").bind(now,k).run();return reply(r,{id:k,revoked:true})}
+ if(p==='/api/admin/publish'||p==='/api/admin/revoke'){
+  await centralTable(db);
+  let current=await sharedSnapshot(db);
+  if(!current.revision||d.revision!==current.revision)die(409,'Actualiza la Central compartida R26 antes de publicar o retirar accesos.');
+  let k=id(d.id),c=projectCentral(current.state).find(x=>x.id===k);
+  if(p==='/api/admin/publish'){
+   if(!c||!c.active)die(409,'Activa primero el contenedor en la Central compartida.');
+   let old=await db.prepare('SELECT nonce,token_hash FROM nexo_containers WHERE id=?').bind(k).first();
+   if(old?.nonce&&old?.token_hash&&await hash(await tokenFor(key,old.nonce))!==old.token_hash)die(409,'Clave de Central cambiada. No se ha alterado el acceso.');
+   let n=b64(crypto.getRandomValues(new Uint8Array(32))),t=await tokenFor(key,n),h=await hash(t);
+   let q=await db.prepare('INSERT INTO nexo_containers(id,payload,active,nonce,token_hash,updated_at) SELECT ?,?,1,?,?,? WHERE EXISTS (SELECT 1 FROM nexo_central WHERE id=1 AND revision=?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,active=excluded.active,nonce=COALESCE(nexo_containers.nonce,excluded.nonce),token_hash=COALESCE(nexo_containers.token_hash,excluded.token_hash),updated_at=excluded.updated_at').bind(k,JSON.stringify(c),n,h,now,d.revision).run();
+   if(!q.meta.changes)die(409,'La Central ha cambiado. Actualiza antes de publicar.');
+   let row=await db.prepare('SELECT nonce,token_hash FROM nexo_containers WHERE id=? AND active=1').bind(k).first();if(!row?.nonce)die(409,'Acceso retirado');let token=await tokenFor(key,row.nonce);if(await hash(token)!==row.token_hash)die(409,'Clave de Central cambiada. No se ha generado otro enlace.');
+   return reply(r,{id:k,token,updatedAt:now});
+  }
+  let q=await db.prepare("UPDATE nexo_containers SET active=0,nonce=NULL,token_hash=NULL,payload='{}',last_seen=NULL,updated_at=? WHERE id=? AND EXISTS (SELECT 1 FROM nexo_central WHERE id=1 AND revision=?)").bind(now,k,d.revision).run();
+  if(!q.meta.changes)die(409,'El contenedor o la revisión han cambiado. Actualiza antes de retirar.');
+  return reply(r,{id:k,revoked:true});
+ }
  die(404,'No encontrado');
  }catch(e){return reply(r,{error:e.status?e.message:'Error del servidor NEXO'},e.status||500)}
 }};
