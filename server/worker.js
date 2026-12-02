@@ -84,7 +84,7 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
   if(before.operation===d.operation){if(JSON.stringify(before.state)!==JSON.stringify(s))die(409,'Identificador de operación reutilizado');return reply(r,before)}
   if(before.revision!==d.revision)die(409,'Otra Central ha modificado los datos. No se ha sobrescrito ningún registro. Conserva tu borrador.');
   if(!s.apps.length||!s.users.length)die(400,'Protección anti-vaciado: catálogo y operarios deben contener datos.');
-  if(d.revision===0&&(!d.migration||d.backupConfirmed!==true||removed.length))die(400,'La primera migración requiere copia del taller confirmada.');
+  if(d.revision===0&&(!d.migration||d.backupConfirmed!==true||d.syncPublished!==true||removed.length))die(400,'La primera migración requiere copia del taller confirmada.');
   if(d.revision>0&&d.migration)die(409,'La Central ya existe.');
   const newIds=new Set(s.users.map(u=>u.id)),oldIds=new Set(before.state?.users.map(u=>u.id)||[]);
   if(removed.some(k=>!oldIds.has(k)||newIds.has(k)))die(400,'Retirada de contenedor no válida.');
@@ -95,7 +95,6 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
   // The SQL guard also catches a publication created between the validation read and the write.
   const guard="NOT EXISTS (SELECT 1 FROM nexo_containers c WHERE c.token_hash IS NOT NULL AND NOT EXISTS (SELECT 1 FROM json_each(?, '$.users') u WHERE json_extract(u.value,'$.id')=c.id) AND NOT EXISTS (SELECT 1 FROM json_each(?) x WHERE x.value=c.id))";
   let write=d.revision===0?db.prepare("INSERT INTO nexo_central(id,revision,payload,updated_at) SELECT 1,1,?,? WHERE "+guard+" ON CONFLICT(id) DO NOTHING").bind(payload,now,payload,retired):db.prepare("UPDATE nexo_central SET revision=revision+1,payload=?,updated_at=? WHERE id=1 AND revision=? AND "+guard).bind(payload,now,d.revision,payload,retired);
-  if(d.revision===0){let q=await write.run();if(!q.meta.changes){let latest=await sharedSnapshot(db);if(latest.operation===d.operation)return reply(r,latest);die(409,'La Central ya fue inicializada o faltan fichas publicadas. No se ha sobrescrito nada.')}return reply(r,await sharedSnapshot(db))}
   // D1 batch is atomic: all projections and explicit revocations commit with the CAS revision, or none do.
   const cas="EXISTS (SELECT 1 FROM nexo_central WHERE id=1 AND revision=? AND json_extract(payload,'$.operation')=?)";
   let refresh=db.prepare("WITH projection AS (SELECT value AS p,json_extract(value,'$.id') AS id,json_extract(value,'$.active') AS active FROM json_each(?, '$.mobile')) UPDATE nexo_containers SET payload=(SELECT p FROM projection WHERE projection.id=nexo_containers.id),active=(SELECT active FROM projection WHERE projection.id=nexo_containers.id),updated_at=? WHERE token_hash IS NOT NULL AND "+cas+" AND EXISTS (SELECT 1 FROM projection WHERE projection.id=nexo_containers.id AND (projection.p<>nexo_containers.payload OR projection.active<>nexo_containers.active))").bind(payload,now,next,d.operation);
@@ -110,22 +109,30 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(p==='/api/admin/publish'||p==='/api/admin/revoke'){
   await centralTable(db);
   let current=await sharedSnapshot(db);
-  if(!current.revision||d.revision!==current.revision)die(409,'Actualiza la Central compartida R26 antes de publicar o retirar accesos.');
-  let k=id(d.id),c=projectCentral(current.state).find(x=>x.id===k);
+  if(!current.revision||d.revision!==current.revision||!/^op-[A-Za-z0-9_-]{1,117}$/.test(d.operation||''))die(409,'Actualiza la Central compartida R26 antes de publicar o retirar accesos.');
+  let k=id(d.id),c=projectCentral(current.state).find(x=>x.id===k),next=current.revision+1;
+  const cas="EXISTS (SELECT 1 FROM nexo_central WHERE id=1 AND revision=? AND json_extract(payload,'$.operation')=?)";
   if(p==='/api/admin/publish'){
    if(!c||!c.active)die(409,'Activa primero el contenedor en la Central compartida.');
    let old=await db.prepare('SELECT nonce,token_hash FROM nexo_containers WHERE id=?').bind(k).first();
-   if(old?.nonce&&old?.token_hash&&await hash(await tokenFor(key,old.nonce))!==old.token_hash)die(409,'Clave de Central cambiada. No se ha alterado el acceso.');
+   if(old?.nonce&&old?.token_hash){
+    let existing=await tokenFor(key,old.nonce);if(await hash(existing)!==old.token_hash)die(409,'Clave de Central cambiada. No se ha alterado el acceso.');
+    // Retrieving an already published access is not a write.
+    return reply(r,{id:k,token:existing,snapshot:current,updatedAt:current.updatedAt});
+   }
    let n=b64(crypto.getRandomValues(new Uint8Array(32))),t=await tokenFor(key,n),h=await hash(t);
-   let q=await db.prepare('INSERT INTO nexo_containers(id,payload,active,nonce,token_hash,updated_at) SELECT ?,?,1,?,?,? WHERE EXISTS (SELECT 1 FROM nexo_central WHERE id=1 AND revision=?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,active=excluded.active,nonce=COALESCE(nexo_containers.nonce,excluded.nonce),token_hash=COALESCE(nexo_containers.token_hash,excluded.token_hash),updated_at=excluded.updated_at').bind(k,JSON.stringify(c),n,h,now,d.revision).run();
-   if(!q.meta.changes)die(409,'La Central ha cambiado. Actualiza antes de publicar.');
+   let bump=db.prepare("UPDATE nexo_central SET revision=revision+1,payload=json_set(payload,'$.operation',?),updated_at=? WHERE id=1 AND revision=?").bind(d.operation,now,d.revision);
+   let write=db.prepare('INSERT INTO nexo_containers(id,payload,active,nonce,token_hash,updated_at) SELECT ?,?,1,?,?,? WHERE '+cas+' ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,active=excluded.active,nonce=COALESCE(nexo_containers.nonce,excluded.nonce),token_hash=COALESCE(nexo_containers.token_hash,excluded.token_hash),updated_at=excluded.updated_at').bind(k,JSON.stringify(c),n,h,now,next,d.operation);
+   let q=await db.batch([bump,write]);if(!q[0].meta.changes||!q[1].meta.changes)die(409,'La Central ha cambiado. Actualiza antes de publicar.');
    let row=await db.prepare('SELECT nonce,token_hash FROM nexo_containers WHERE id=? AND active=1').bind(k).first();if(!row?.nonce)die(409,'Acceso retirado');let token=await tokenFor(key,row.nonce);if(await hash(token)!==row.token_hash)die(409,'Clave de Central cambiada. No se ha generado otro enlace.');
-   return reply(r,{id:k,token,updatedAt:now});
+   return reply(r,{id:k,token,snapshot:await sharedSnapshot(db),updatedAt:now});
   }
-  let q=await db.prepare("UPDATE nexo_containers SET active=0,nonce=NULL,token_hash=NULL,payload='{}',last_seen=NULL,updated_at=? WHERE id=? AND EXISTS (SELECT 1 FROM nexo_central WHERE id=1 AND revision=?)").bind(now,k,d.revision).run();
-  if(!q.meta.changes)die(409,'El contenedor o la revisión han cambiado. Actualiza antes de retirar.');
-  return reply(r,{id:k,revoked:true});
+  let bump=db.prepare("UPDATE nexo_central SET revision=revision+1,payload=json_set(payload,'$.operation',?),updated_at=? WHERE id=1 AND revision=? AND EXISTS (SELECT 1 FROM nexo_containers WHERE id=? AND token_hash IS NOT NULL)").bind(d.operation,now,d.revision,k);
+  let revoke=db.prepare("UPDATE nexo_containers SET active=0,nonce=NULL,token_hash=NULL,payload='{}',last_seen=NULL,updated_at=? WHERE id=? AND "+cas).bind(now,k,next,d.operation);
+  let q=await db.batch([bump,revoke]);if(!q[0].meta.changes||!q[1].meta.changes)die(409,'El contenedor o la revisión han cambiado. Actualiza antes de retirar.');
+  return reply(r,{id:k,revoked:true,snapshot:await sharedSnapshot(db)});
  }
+
  die(404,'No encontrado');
  }catch(e){return reply(r,{error:e.status?e.message:'Error del servidor NEXO'},e.status||500)}
 }};
