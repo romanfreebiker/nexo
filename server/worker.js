@@ -9,7 +9,7 @@ const b64=a=>btoa(String.fromCharCode(...a)).replace(/\+/g,'-').replace(/\//g,'_
 const hash=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(s))),b=>b.toString(16).padStart(2,'0')).join('');
 async function equal(a,b){if(!a||!b)return false;let x=await hash(a),y=await hash(b),d=0;for(let i=0;i<x.length;i++)d|=x.charCodeAt(i)^y.charCodeAt(i);return d===0}
 async function tokenFor(key,nonce){let k=await crypto.subtle.importKey('raw',enc.encode(key),{name:'HMAC',hash:'SHA-256'},false,['sign']);return b64(new Uint8Array(await crypto.subtle.sign('HMAC',k,enc.encode('nexo-mobile-v1:'+nonce))))}
-function cors(r){let o=r.headers.get('Origin');return o===ORIGIN||o===new URL(r.url).origin?{'Access-Control-Allow-Origin':o,'Vary':'Origin','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Max-Age':'600'}:{}}
+function cors(r){let o=r.headers.get('Origin');return o===ORIGIN||o===new URL(r.url).origin?{'Access-Control-Allow-Origin':o,'Access-Control-Allow-Credentials':'true','Vary':'Origin','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Max-Age':'600'}:{}}
 function reply(r,x,status=200){return new Response(JSON.stringify(x),{status,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff',...cors(r)}})}
 function str(v,max,required=false){if(typeof v!=='string'||v.length>max||required&&!v.trim())die(400,'Datos de contenedor inválidos');return v.trim()}
 function id(v){let x=str(v,120,true);if(!/^[A-Za-z0-9_-]+$/.test(x))die(400,'Identificador inválido');return x}
@@ -50,6 +50,60 @@ function validateCentral(s){
 }
 function projectCentral(s){let am=new Map(s.apps.map(x=>[x.id,x])),dm=new Map(s.departments.map(x=>[x.id,x.name])),normalize=v=>{let u=new URL(v);u.hash='';u.pathname=u.pathname.replace(/\/+$/,'')||'/';return u.href};return s.users.map(u=>clean({id:u.id,name:u.name,department:dm.get(u.departmentId)||'',sector:u.area,role:u.role,active:u.active,apps:u.links.filter(l=>am.get(l.appId)?.enabled).map(l=>{let a=am.get(l.appId);return {id:a.id,name:a.name,desc:a.desc,color:a.color,url:l.url,central:l.central===true||!!a.url&&normalize(a.url)===normalize(l.url)}})}))}
 
+const CENTRAL_COOKIE = '__Secure-nexo-central';
+const CENTRAL_SESSION_SECONDS = 30 * 24 * 60 * 60;
+
+function centralCookie(r) {
+ const match = (r.headers.get('Cookie') || '').match(/(?:^|; *)__Secure-nexo-central=([A-Za-z0-9_-]{43})(?:;|$)/);
+ return match ? match[1] : '';
+}
+
+function centralSessionResponse(r, token, lifetime) {
+ const response = reply(r, {ok:true});
+ response.headers.append('Set-Cookie',
+  CENTRAL_COOKIE + '=' + token + '; Path=/api/admin; Max-Age=' + lifetime +
+  '; Secure; HttpOnly; SameSite=None; Partitioned');
+ return response;
+}
+
+async function centralSessionId(key, token) {
+ return tokenFor(key, 'central-session:' + token);
+}
+
+async function manageCentralSession(r, db, key) {
+ if (!cors(r)['Access-Control-Allow-Origin']) die(403, 'Origen no autorizado');
+ const {action} = await jsonBody(r);
+ if (action !== 'start' && action !== 'end') die(400, 'Acción de sesión no válida');
+ if (action === 'start' && !await equal(bearer(r), key)) die(401, 'Clave de Central incorrecta');
+ const previous = centralCookie(r);
+ await db.prepare('CREATE TABLE IF NOT EXISTS nexo_central_sessions (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)').run();
+ if (action === 'end') {
+  if (previous) await db.prepare('DELETE FROM nexo_central_sessions WHERE id=?')
+   .bind(await centralSessionId(key, previous)).run();
+  return centralSessionResponse(r, '', 0);
+ }
+ const token = b64(crypto.getRandomValues(new Uint8Array(32)));
+ const now = Math.floor(Date.now() / 1000);
+ const writes = [
+  db.prepare('DELETE FROM nexo_central_sessions WHERE expires_at<=?').bind(now),
+  db.prepare('INSERT INTO nexo_central_sessions(id,expires_at) VALUES(?,?)')
+   .bind(await centralSessionId(key, token), now + CENTRAL_SESSION_SECONDS),
+ ];
+ if (previous) writes.push(db.prepare('DELETE FROM nexo_central_sessions WHERE id=?')
+  .bind(await centralSessionId(key, previous)));
+ await db.batch(writes);
+ return centralSessionResponse(r, token, CENTRAL_SESSION_SECONDS);
+}
+
+async function centralAuthorized(r, db, key) {
+ if (r.headers.has('Authorization')) return equal(bearer(r), key);
+ const token = centralCookie(r);
+ if (!token || !cors(r)['Access-Control-Allow-Origin']) return false;
+ const session = await db.prepare('SELECT expires_at FROM nexo_central_sessions WHERE id=?')
+  .bind(await centralSessionId(key, token)).first();
+ return !!session && session.expires_at > Math.floor(Date.now() / 1000);
+}
+
 export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(r.method==='GET'||r.method==='HEAD'){
   if(p===PREVIEW_PATH||p===PREVIEW_PATH+'/')return previewPage(r);
@@ -60,7 +114,7 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(!p.startsWith('/api/'))die(404,'No encontrado');
  if(r.method==='OPTIONS')return Object.keys(cors(r)).length?new Response(null,{status:204,headers:cors(r)}):reply(r,{error:'Origen no autorizado'},403);
  let configured=!!env.NEXO_DB&&/^[A-Za-z0-9_-]{32,128}$/.test(env.NEXO_ADMIN_KEY||'');
- if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24,centralRevision:26});
+ if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24,centralRevision:26,centralSessions:1});
  if(!configured)die(503,'Configura NEXO_DB y NEXO_ADMIN_KEY');
  let db=env.NEXO_DB,key=env.NEXO_ADMIN_KEY,now=new Date().toISOString();
  if((p==='/api/mobile'||p==='/api/mobile/verify')&&r.method==='GET'){
@@ -72,7 +126,8 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
   return reply(r,{container:JSON.parse(row.payload),updatedAt:row.updated_at});
  }
  if(!p.startsWith('/api/admin/'))die(404,'No encontrado');
- if(!await equal(bearer(r),key))die(401,'Clave de Central incorrecta');
+ if(p==='/api/admin/session')return await manageCentralSession(r,db,key);
+  if(!await centralAuthorized(r,db,key))die(401,'Conecta NEXO Central con tu clave.');
  await initialize(db);
  if(p==='/api/admin/status'&&r.method==='GET'){let q=await db.prepare('SELECT id,active,token_hash IS NOT NULL AS published,updated_at,last_seen FROM nexo_containers').all();return reply(r,{service:VERSION,containers:q.results.map(x=>({id:x.id,active:!!x.active,published:!!x.published,updatedAt:x.updated_at,lastSeen:x.last_seen}))})}
  if(p==='/api/admin/central'){
@@ -136,3 +191,4 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  die(404,'No encontrado');
  }catch(e){return reply(r,{error:e.status?e.message:'Error del servidor NEXO'},e.status||500)}
 }};
+
