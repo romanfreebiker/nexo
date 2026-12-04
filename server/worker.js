@@ -51,15 +51,14 @@ function validateCentral(s){
 function projectCentral(s){let am=new Map(s.apps.map(x=>[x.id,x])),dm=new Map(s.departments.map(x=>[x.id,x.name])),normalize=v=>{let u=new URL(v);u.hash='';u.pathname=u.pathname.replace(/\/+$/,'')||'/';return u.href};return s.users.map(u=>clean({id:u.id,name:u.name,department:dm.get(u.departmentId)||'',sector:u.area,role:u.role,active:u.active,apps:u.links.filter(l=>am.get(l.appId)?.enabled).map(l=>{let a=am.get(l.appId);return {id:a.id,name:a.name,desc:a.desc,color:a.color,url:l.url,central:l.central===true||!!a.url&&normalize(a.url)===normalize(l.url)}})}))}
 
 const CENTRAL_COOKIE = '__Secure-nexo-central';
-const CENTRAL_SESSION_SECONDS = 30 * 24 * 60 * 60;
+const CENTRAL_COOKIE_SECONDS = 400 * 24 * 60 * 60;
 
 function centralCookie(r) {
  const match = (r.headers.get('Cookie') || '').match(/(?:^|; *)__Secure-nexo-central=([A-Za-z0-9_-]{43})(?:;|$)/);
  return match ? match[1] : '';
 }
 
-function centralSessionResponse(r, token, lifetime) {
- const response = reply(r, {ok:true});
+function setCentralSessionCookie(response, token, lifetime = CENTRAL_COOKIE_SECONDS) {
  response.headers.append('Set-Cookie',
   CENTRAL_COOKIE + '=' + token + '; Path=/api/admin; Max-Age=' + lifetime +
   '; Secure; HttpOnly; SameSite=None; Partitioned');
@@ -80,28 +79,38 @@ async function manageCentralSession(r, db, key) {
  if (action === 'end') {
   if (previous) await db.prepare('DELETE FROM nexo_central_sessions WHERE id=?')
    .bind(await centralSessionId(key, previous)).run();
-  return centralSessionResponse(r, '', 0);
+  return setCentralSessionCookie(reply(r, {ok:true}), '', 0);
  }
  const token = b64(crypto.getRandomValues(new Uint8Array(32)));
  const now = Math.floor(Date.now() / 1000);
  const writes = [
-  db.prepare('DELETE FROM nexo_central_sessions WHERE expires_at<=?').bind(now),
+  db.prepare('DELETE FROM nexo_central_sessions WHERE expires_at>0 AND expires_at<=?').bind(now),
   db.prepare('INSERT INTO nexo_central_sessions(id,expires_at) VALUES(?,?)')
-   .bind(await centralSessionId(key, token), now + CENTRAL_SESSION_SECONDS),
+   .bind(await centralSessionId(key, token), 0),
  ];
  if (previous) writes.push(db.prepare('DELETE FROM nexo_central_sessions WHERE id=?')
   .bind(await centralSessionId(key, previous)));
  await db.batch(writes);
- return centralSessionResponse(r, token, CENTRAL_SESSION_SECONDS);
+ return setCentralSessionCookie(reply(r, {ok:true}), token);
 }
 
 async function centralAuthorized(r, db, key) {
- if (r.headers.has('Authorization')) return equal(bearer(r), key);
+ if (r.headers.has('Authorization')) return await equal(bearer(r), key) ? {token:'', upgraded:false} : null;
  const token = centralCookie(r);
  if (!token || !cors(r)['Access-Control-Allow-Origin']) return false;
+ const sessionId = await centralSessionId(key, token);
  const session = await db.prepare('SELECT expires_at FROM nexo_central_sessions WHERE id=?')
-  .bind(await centralSessionId(key, token)).first();
- return !!session && session.expires_at > Math.floor(Date.now() / 1000);
+  .bind(sessionId).first();
+ if (!session) return false;
+ if (session.expires_at === 0) return {token, upgraded:false};
+ const now = Math.floor(Date.now() / 1000);
+ if (session.expires_at <= now) return false;
+ // Upgrade an existing remembered browser only while its R26.4 session is still valid.
+ const update = await db.prepare('UPDATE nexo_central_sessions SET expires_at=0 WHERE id=? AND expires_at>?')
+  .bind(sessionId, now).run();
+ if (update.meta.changes) return {token, upgraded:true};
+ const current = await db.prepare('SELECT expires_at FROM nexo_central_sessions WHERE id=?').bind(sessionId).first();
+ return current?.expires_at === 0 ? {token, upgraded:true} : false;
 }
 
 export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
@@ -114,7 +123,7 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  if(!p.startsWith('/api/'))die(404,'No encontrado');
  if(r.method==='OPTIONS')return Object.keys(cors(r)).length?new Response(null,{status:204,headers:cors(r)}):reply(r,{error:'Origen no autorizado'},403);
  let configured=!!env.NEXO_DB&&/^[A-Za-z0-9_-]{32,128}$/.test(env.NEXO_ADMIN_KEY||'');
- if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24,centralRevision:26,centralSessions:1});
+ if(p==='/api/health'&&r.method==='GET')return reply(r,{service:VERSION,configured,uiRevision:23,installerSeparated:true,previewRevision:24,centralRevision:26,centralSessions:2});
  if(!configured)die(503,'Configura NEXO_DB y NEXO_ADMIN_KEY');
  let db=env.NEXO_DB,key=env.NEXO_ADMIN_KEY,now=new Date().toISOString();
  if((p==='/api/mobile'||p==='/api/mobile/verify')&&r.method==='GET'){
@@ -127,12 +136,20 @@ export default {async fetch(r,env,ctx){let p=new URL(r.url).pathname;try{
  }
  if(!p.startsWith('/api/admin/'))die(404,'No encontrado');
  if(p==='/api/admin/session')return await manageCentralSession(r,db,key);
-  if(!await centralAuthorized(r,db,key))die(401,'Conecta NEXO Central con tu clave.');
+ const authorization=await centralAuthorized(r,db,key);
+ if(!authorization)return reply(r,{error:'Conecta NEXO Central con tu clave.'},401);
  await initialize(db);
- if(p==='/api/admin/status'&&r.method==='GET'){let q=await db.prepare('SELECT id,active,token_hash IS NOT NULL AS published,updated_at,last_seen FROM nexo_containers').all();return reply(r,{service:VERSION,containers:q.results.map(x=>({id:x.id,active:!!x.active,published:!!x.published,updatedAt:x.updated_at,lastSeen:x.last_seen}))})}
+ if(p==='/api/admin/status'&&r.method==='GET'){
+  const q=await db.prepare('SELECT id,active,token_hash IS NOT NULL AS published,updated_at,last_seen FROM nexo_containers').all();
+  const response=reply(r,{service:VERSION,containers:publicRows(q.results)});
+  return authorization.token?setCentralSessionCookie(response,authorization.token):response;
+ }
  if(p==='/api/admin/central'){
   await centralTable(db);
-  if(r.method==='GET')return reply(r,await sharedSnapshot(db));
+  if(r.method==='GET'){
+    const response=reply(r,await sharedSnapshot(db));
+    return authorization.upgraded?setCentralSessionCookie(response,authorization.token):response;
+   }
   let d=await jsonBody(r);
   if(!Number.isSafeInteger(d.revision)||d.revision<0||!/^op-[A-Za-z0-9_-]{1,117}$/.test(d.operation||'')||!Array.isArray(d.removed)||d.removed.length>1000)die(400,'Solicitud de revisión inválida');
   let s=validateCentral(d.state),removed=[...new Set(d.removed.map(id))],before=await sharedSnapshot(db);
