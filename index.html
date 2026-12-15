@@ -473,4 +473,24 @@ function renderMobileAccess(o){o.append(el('h1','Accesos móviles'),el('p','Cons
 function renderMobilePermissions(o){o.append(el('h1','Permisos'),el('p','El departamento, sector y cargo son organizativos. No otorgan permisos a las aplicaciones de destino.'),el('p','NEXO comprueba el acceso personal en el servidor antes de abrir un programa. La Central puede desactivar o retirar el contenedor. Los enlaces de gestión requieren doble confirmación y conservan la autenticación propia de cada programa.'),el('p','No compartas enlaces personales fuera de su destinatario. El acceso móvil es un enlace revocable, no una autenticación por dispositivo.'),button('Ir a Distribución',()=>mobileGo('sharing'),'primary'))}
 window.addEventListener('online',()=>{if(!mobileServer.connected)reconnectCentral();else if(mobileServer.connected)syncMobile()});
 window.addEventListener('storage',e=>{if(e.key?.startsWith(draftPrefix())&&!document.hidden&&!document.querySelector('dialog[open]'))void centralPull()});setInterval(()=>{if(!document.hidden&&!document.querySelector('dialog[open]'))void centralPull()},15000);window.addEventListener('focus',()=>{if(!document.querySelector('dialog[open]'))void centralPull()});updateMobileState();reconnectCentral();
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{page=b.dataset.page;orgContainer=false;selectedUser=null;document.querySelectorAll('nav button').forEach(n=>n.setAttribute('aria-current',String(n===b)));$('catalog').hidden=page!=='catalog';$('other').hidden=page==='catalog';render()});$('full').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()}catch{toast('Pantalla completa no disponible en este navegador.')}};document.addEventListener('fullscreenchange',()=>$('full').textContent=document.fullscreenElement?'Salir de pantalla completa':'⛶ Pantalla completa');render()})();</script></body></html>
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{page=b.dataset.page;orgContainer=false;selectedUser=null;document.querySelectorAll('nav button').forEach(n=>n.setAttribute('aria-current',String(n===b)));$('catalog').hidden=page!=='catalog';$('other').hidden=page==='catalog';render()});$('full').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen()}catch{toast('Pantalla completa no disponible en este navegador.')}};document.addEventListener('fullscreenchange',()=>$('full').textContent=document.fullscreenElement?'Salir de pantalla completa':'⛶ Pantalla completa');render()})();</script><script>
+function ldhFreshApplication(u,stamp=Date.now()){
+  // Only LDH-owned static application pages. Never rewrite Workers, API or third-party access URLs.
+  const allowed={
+    'https://romanfreebiker.github.io':['/fusion-vr-studio','/nexo'],
+    'https://tallermantenimiento.github.io':['/GESTION-TALLER-V2','/compras-mantenimiento-app','/compras-mantenimiento','/control-vehiculos','/fusion-vr-studio','/nexo']
+  };
+  if(u.protocol==='https:'&&!u.username&&!u.password&&
+      (allowed[u.origin]||[]).some(p=>u.pathname===p||u.pathname.startsWith(p+'/'))&&
+      (u.pathname.endsWith('/')||/\.html$/i.test(u.pathname)||allowed[u.origin].includes(u.pathname))){
+    u.searchParams.set('_ldhrev',String(stamp));
+  }
+  return u;
+}
+
+document.addEventListener('click',event=>{
+  const link=event.target.closest?.('a[href]');
+  if(!link||link.target!=='_blank'||link.hasAttribute('download'))return;
+  try{const u=new URL(link.href);const next=ldhFreshApplication(u);if(next.href!==link.href)link.href=next.href}catch{}
+},true);
+</script></body></html>
